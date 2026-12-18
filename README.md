@@ -1,14 +1,11 @@
 # Fractional Momentum in PyTorch
 
-Исследование дробного momentum (порядка α) для оптимизации нейронных сетей.
-
 ## Структура проекта
-* `src/` — исходный код (оптимизаторы, модель, скрипты обучения).
-* `data/` — данные (скачиваются автоматически, в git не входят).
-* `main_experiments.py` — главный скрипт для подбора LR, запуска экспериментов и построения графиков.
+* `src/` — исходный код.
+* `main_experiments.py` — главный скрипт (запускается из корня).
+* `data/`, `results/` — игнорируются Git.
 
 ## Как запустить
-1. Установите зависимости: `pip install torch torchvision matplotlib numpy`
-2. Запустите главный скрипт из корневой папки проекта:
 ```bash
-python main_experiments.py
+# Запуск из корневой папки проекта (где лежит main_experiments.py)
+python main_experiments.py --dataset MNIST --epochs 3

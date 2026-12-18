@@ -1,28 +1,23 @@
+import torch
 import torchvision
 import torchvision.transforms as transforms
+from torch.utils.data import random_split
 
-def get_data_loaders(dataset_name='MNIST', data_dir='./data'):
-    """
-    Возвращает trainset и testset (без DataLoader, 
-    так как DataLoader создается внутри train.py для контроля seed).
-    """
+def get_data_loaders(dataset_name='MNIST', data_dir='./data', val_ratio=0.1):
     if dataset_name == 'MNIST':
-        transform = transforms.Compose([
-            transforms.ToTensor(), 
-            transforms.Normalize((0.5,), (0.5,))
-        ])
-        trainset = torchvision.datasets.MNIST(root=data_dir, train=True, download=True, transform=transform)
+        transform = transforms.Compose([transforms.ToTensor(), transforms.Normalize((0.5,), (0.5,))])
+        full_trainset = torchvision.datasets.MNIST(root=data_dir, train=True, download=True, transform=transform)
         testset = torchvision.datasets.MNIST(root=data_dir, train=False, download=True, transform=transform)
-        
-    elif dataset_name == 'CIFAR10':
-        transform = transforms.Compose([
-            transforms.ToTensor(), 
-            transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5))
-        ])
-        trainset = torchvision.datasets.CIFAR10(root=data_dir, train=True, download=True, transform=transform)
-        testset = torchvision.datasets.CIFAR10(root=data_dir, train=False, download=True, transform=transform)
-        
     else:
-        raise ValueError(f"Датасет {dataset_name} не поддерживается.")
+        transform = transforms.Compose([transforms.ToTensor(), transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5))])
+        full_trainset = torchvision.datasets.CIFAR10(root=data_dir, train=True, download=True, transform=transform)
+        testset = torchvision.datasets.CIFAR10(root=data_dir, train=False, download=True, transform=transform)
 
-    return trainset, testset
+    val_size = int(len(full_trainset) * val_ratio)
+    train_size = len(full_trainset) - val_size
+    
+    # ФИКС: Используем генератор с seed для воспроизводимости validation set
+    generator = torch.Generator().manual_seed(42)
+    trainset, valset = random_split(full_trainset, [train_size, val_size], generator=generator)
+
+    return trainset, valset, testset

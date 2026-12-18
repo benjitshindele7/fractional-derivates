@@ -7,11 +7,8 @@ class SimpleCNN(nn.Module):
         self.conv2 = nn.Conv2d(16, 32, 3, padding=1)
         self.pool = nn.MaxPool2d(2, 2)
         
-        # Calcul dynamique de la taille de la couche linéaire
-        # Pour MNIST (28x28) -> après 2 poolings -> 7x7
-        # Pour CIFAR10 (32x32) -> après 2 poolings -> 8x8
-        dummy_size = 28 if in_channels == 1 else 32
-        out_size = dummy_size // 4 
+        img_size = 28 if in_channels == 1 else 32
+        out_size = img_size // 4
         
         self.fc1 = nn.Linear(32 * out_size * out_size, 128)
         self.fc2 = nn.Linear(128, num_classes)
@@ -20,8 +17,7 @@ class SimpleCNN(nn.Module):
     def forward(self, x):
         x = self.pool(self.relu(self.conv1(x)))
         x = self.pool(self.relu(self.conv2(x)))
-        # Utilisation de x.size(0) pour être robuste
-        x = x.view(x.size(0), -1) 
+        x = x.view(x.size(0), -1)
         x = self.relu(self.fc1(x))
         x = self.fc2(x)
         return x

@@ -1,112 +1,442 @@
+import argparse
+import copy
+import os
+import time
+
+import matplotlib.pyplot as plt
+import numpy as np
 import torch
 import torch.optim as optim
-import numpy as np
-import os
-import matplotlib.pyplot as plt
+
 from src.models import SimpleCNN
 from src.data import get_data_loaders
-from src.train import train_and_evaluate, get_optimizer_memory, plot_kernels
-from src.optimizers import HonestFractionalMomentum, FastFractionalMomentum, fit_fast_to_honest
-import copy
+from src.train import train_and_evaluate
+from src.optimizers import (
+    HonestFractionalMomentum,
+    FastFractionalMomentum,
+    fit_fast_to_honest,
+)
+
 
 def set_seed(seed=42):
     torch.manual_seed(seed)
     np.random.seed(seed)
 
-if __name__ == "__main__":
-    EPOCHS_SEARCH = 2 # Для теста LR хватит 2 эпох
-    EPOCHS_FINAL = 3  # Для финального сравнения
-    RUNS = 3
-    DATASET = 'MNIST'
-    ALPHA = 0.5
-    N = 20
-    K = 4
 
-    os.makedirs('results', exist_ok=True)
-    
-    print("Загрузка данных...")
-    trainset, testset = get_data_loaders(DATASET)
-    base_model = SimpleCNN(in_channels=1 if DATASET == 'MNIST' else 3)
-    
-    # --- ЭТАП 1: ПОДБОР LEARNING RATE ---
-    print("\n=== ЭТАП 1: Подбор оптимального Learning Rate ===")
-    lrs_to_test = [0.001, 0.005, 0.01, 0.05]
-    
-    best_lrs = {"SGD": 0.01, "Honnête": 0.01, "Rapide": 0.01}
-    best_acc = {"SGD": 0, "Honnête": 0, "Rapide": 0}
-    
+def get_in_channels(dataset_name: str) -> int:
+    return 3 if dataset_name.upper() == "CIFAR10" else 1
+
+
+def check_model_shapes():
+    """
+    Verify that a dummy batch of MNIST and CIFAR-10 gives output shape [batch_size, 10].
+    """
+    print("\n=== MODEL SHAPE CHECK ===")
+    for name, ch, size in [("MNIST", 1, 28), ("CIFAR10", 3, 32)]:
+        model = SimpleCNN(in_channels=ch)
+        x = torch.randn(4, ch, size, size)
+        out = model(x)
+        print(f"[CHECK] {name}: output shape = {tuple(out.shape)} (expected [4, 10])")
+        assert out.shape == (4, 10), f"Wrong output shape for {name}: {out.shape}"
+    print("Shape check passed.\n")
+
+
+def analyze_and_plot_kernels(
+    alpha=0.5,
+    N=20,
+    K=4,
+    max_lag_fit=100,
+    max_lag_plot=200,
+    save_path="results/kernels_tail.png",
+):
+    """
+    Analyze the fast kernel tail and plot:
+    1) impulse response (kernel weights),
+    2) response to constant unit gradient (cumulative sum),
+    with limits 1.0 and sum(coeffs) (~1.0898).
+    """
+    print("\n=== KERNEL TAIL ANALYSIS ===")
+
+    # Honest kernel (fractional integral weights, normalized on 0..N)
+    w_honest = [1.0]
+    for k in range(1, N + 1):
+        w_honest.append(w_honest[-1] * (k - 1 + alpha) / k)
+    w_honest = np.array(w_honest, dtype=np.float64)
+    w_honest = w_honest / w_honest.sum()
+
+    # Fast kernel coefficients fitted on 0..max_lag_fit with zero-padded target
+    betas, coeffs = fit_fast_to_honest(alpha, N, K, max_lag=max_lag_fit)
+    betas = np.array(betas, dtype=np.float64)
+    coeffs = np.array(coeffs, dtype=np.float64)
+
+    lags = np.arange(0, max_lag_plot + 1)
+    w_fast = np.zeros_like(lags, dtype=np.float64)
+    for b, c in zip(betas, coeffs):
+        w_fast += c * (1.0 - b) * (b ** lags)
+
+    sum_0_N = float(w_fast[: N + 1].sum())
+    sum_to_100 = float(w_fast[:101].sum())
+    sum_total_inf = float(coeffs.sum())  # since sum_{k=0..inf} (1-b)b^k = 1
+    tail_after_N = sum_total_inf - sum_0_N
+
+    print(f"alpha={alpha}, N={N}, K={K}")
+    print(f"Sum of fast weights on lags 0..{N} : {sum_0_N:.4f}")
+    print(f"Tail after lag {N} (to infinity)   : {tail_after_N:.4f}")
+    print(f"Total sum (to infinity)            : {sum_total_inf:.4f}")
+    print(f"Sum truncated at lag 100           : {sum_to_100:.4f}")
+    print(
+        f"Steady-state step ratio (Fast / Honest) = {sum_total_inf:.4f} "
+        f"({(sum_total_inf - 1.0) * 100:.2f}% larger)"
+    )
+
+    os.makedirs("results", exist_ok=True)
+
+    plt.figure(figsize=(13, 5))
+
+    # 1) Impulse response
+    plt.subplot(1, 2, 1)
+    plt.plot(np.arange(N + 1), w_honest, "o--", label="Honest kernel (0..N)")
+    plt.plot(lags, w_fast, "-", label=f"Fast kernel (K={K})")
+    plt.axvline(N, color="gray", linestyle=":", label=f"N={N}")
+    plt.title("Impulse response (unit gradient)")
+    plt.xlabel("Lag k")
+    plt.ylabel("Weight")
+    plt.legend()
+    plt.grid(True)
+
+    # 2) Constant unit gradient response = cumulative sum of weights
+    cum_honest = np.ones_like(lags, dtype=np.float64)  # normalized honest sum = 1.0
+    cum_fast = np.cumsum(w_fast)
+
+    plt.subplot(1, 2, 2)
+    plt.plot(lags, cum_honest, "--", label="Honest limit = 1.0")
+    plt.plot(lags, cum_fast, "-", label="Fast cumulative sum")
+    plt.axhline(1.0, color="blue", linestyle=":", label="Limit 1.0")
+    plt.axhline(
+        sum_total_inf,
+        color="red",
+        linestyle=":",
+        label=f"Limit {sum_total_inf:.4f}",
+    )
+    plt.title("Response to constant unit gradient")
+    plt.xlabel("Step / lag")
+    plt.ylabel("Cumulative weight")
+    plt.legend()
+    plt.grid(True)
+
+    plt.tight_layout()
+    plt.savefig(save_path)
+    plt.close()
+    print(f"Saved kernel plot to: {save_path}\n")
+
+
+def phase1_lr_search(trainset, valset, in_channels, epochs_search=2):
+    print("\n=== PHASE 1: LR SEARCH ON VALIDATION SET ===")
+    lrs_to_test = [0.001, 0.005, 0.01, 0.05, 0.075, 0.1, 0.2, 0.5]
+
+    best_lrs = {"SGD": 0.01, "Honest": 0.01, "Fast": 0.01}
+    best_acc = {"SGD": -1.0, "Honest": -1.0, "Fast": -1.0}
+
+    # validation accuracy table: lr -> {method: value or None if diverged}
+    val_table = {lr: {} for lr in lrs_to_test}
+
     for lr in lrs_to_test:
-        print(f"Тестируем LR = {lr}")
-        
-        # 1. SGD
-        m_sgd = copy.deepcopy(base_model)
+        print(f"\nTesting LR = {lr}")
+
+        # 1) SGD
+        set_seed(42)
+        m_sgd = SimpleCNN(in_channels=in_channels)
         opt_sgd = optim.SGD(m_sgd.parameters(), lr=lr, momentum=0.9)
-        hist, _ = train_and_evaluate("SGD", opt_sgd, m_sgd, trainset, testset, seed=42, epochs=EPOCHS_SEARCH)
-        if hist['acc'][-1] > best_acc["SGD"]:
-            best_acc["SGD"] = hist['acc'][-1]
-            best_lrs["SGD"] = lr
-            
-        # 2. Honnête
-        m_honest = copy.deepcopy(base_model)
-        opt_honest = HonestFractionalMomentum(m_honest.parameters(), lr=lr, alpha=ALPHA, history_size=N)
-        hist, _ = train_and_evaluate("Honnête", opt_honest, m_honest, trainset, testset, seed=42, epochs=EPOCHS_SEARCH)
-        if hist['acc'][-1] > best_acc["Honnête"]:
-            best_acc["Honnête"] = hist['acc'][-1]
-            best_lrs["Honnête"] = lr
-            
-        # 3. Rapide
-        betas, coeffs = fit_fast_to_honest(ALPHA, N, K)
-        m_fast = copy.deepcopy(base_model)
-        opt_fast = FastFractionalMomentum(m_fast.parameters(), lr=lr, betas=betas, coeffs=coeffs)
-        hist, _ = train_and_evaluate("Rapide", opt_fast, m_fast, trainset, testset, seed=42, epochs=EPOCHS_SEARCH)
-        if hist['acc'][-1] > best_acc["Rapide"]:
-            best_acc["Rapide"] = hist['acc'][-1]
-            best_lrs["Rapide"] = lr
+        try:
+            hist, _, _ = train_and_evaluate(
+                "SGD", opt_sgd, m_sgd, trainset, valset, seed=42, epochs=epochs_search
+            )
+            acc = float(hist["acc"][-1])
+            if np.isnan(acc) or acc < 10.0:
+                val_table[lr]["SGD"] = None
+            else:
+                val_table[lr]["SGD"] = acc
+                if acc > best_acc["SGD"]:
+                    best_acc["SGD"] = acc
+                    best_lrs["SGD"] = lr
+        except Exception:
+            val_table[lr]["SGD"] = None
 
-    print(f"\nЛучшие LR для каждого метода: {best_lrs}")
+        # 2) Honest fractional momentum
+        set_seed(42)
+        m_honest = SimpleCNN(in_channels=in_channels)
+        opt_honest = HonestFractionalMomentum(
+            m_honest.parameters(), lr=lr, alpha=0.5, history_size=20
+        )
+        try:
+            hist, _, _ = train_and_evaluate(
+                "Honest",
+                opt_honest,
+                m_honest,
+                trainset,
+                valset,
+                seed=42,
+                epochs=epochs_search,
+            )
+            acc = float(hist["acc"][-1])
+            if np.isnan(acc) or acc < 10.0:
+                val_table[lr]["Honest"] = None
+            else:
+                val_table[lr]["Honest"] = acc
+                if acc > best_acc["Honest"]:
+                    best_acc["Honest"] = acc
+                    best_lrs["Honest"] = lr
+        except Exception:
+            val_table[lr]["Honest"] = None
 
-    # --- ЭТАП 2: ОСНОВНОЙ ЭКСПЕРИМЕНТ НА 3 SEED'АХ ---
-    print("\n=== ЭТАП 2: Финальное сравнение (3 Seed'а) ===")
-    results = {k: {"acc": [], "mem": []} for k in best_lrs.keys()}
+        # 3) Fast fractional momentum
+        set_seed(42)
+        m_fast = SimpleCNN(in_channels=in_channels)
+        betas, coeffs = fit_fast_to_honest(alpha=0.5, history_size=20, K=4, max_lag=100)
+        opt_fast = FastFractionalMomentum(
+            m_fast.parameters(), lr=lr, betas=betas, coeffs=coeffs
+        )
+        try:
+            hist, _, _ = train_and_evaluate(
+                "Fast", opt_fast, m_fast, trainset, valset, seed=42, epochs=epochs_search
+            )
+            acc = float(hist["acc"][-1])
+            if np.isnan(acc) or acc < 10.0:
+                val_table[lr]["Fast"] = None
+            else:
+                val_table[lr]["Fast"] = acc
+                if acc > best_acc["Fast"]:
+                    best_acc["Fast"] = acc
+                    best_lrs["Fast"] = lr
+        except Exception:
+            val_table[lr]["Fast"] = None
 
-    for run in range(RUNS):
-        current_seed = 42 + run
-        print(f"--- Run {run+1}/{RUNS} (Seed: {current_seed}) ---")
+    # Print validation table for the teacher
+    print("\n=== VALIDATION ACCURACY TABLE ===")
+    print(f"{'LR':<8} | {'SGD':<12} | {'Honest':<12} | {'Fast':<12}")
+    print("-" * 55)
+    for lr in lrs_to_test:
+        def fmt(v):
+            return "DIVERGED" if v is None else f"{v:.2f}"
+
+        print(
+            f"{lr:<8} | {fmt(val_table[lr]['SGD']):<12} | "
+            f"{fmt(val_table[lr]['Honest']):<12} | {fmt(val_table[lr]['Fast']):<12}"
+        )
+
+    print(f"\nSelected best LRs: {best_lrs}")
+    return best_lrs, val_table
+
+
+def phase2_sensitivity(trainset, valset, in_channels):
+    print("\n=== PHASE 2: SENSITIVITY ANALYSIS ===")
+
+    # 1) Accuracy vs alpha
+    print("\nAccuracy vs alpha (Honest, N=20, LR=0.01, 2 epochs):")
+    for alpha in [0.2, 0.5, 0.8]:
+        set_seed(42)
+        model = SimpleCNN(in_channels=in_channels)
+        opt = HonestFractionalMomentum(
+            model.parameters(), lr=0.01, alpha=alpha, history_size=20
+        )
+        hist, _, _ = train_and_evaluate(
+            "Honest", opt, model, trainset, valset, seed=42, epochs=2
+        )
+        print(f"  alpha={alpha}: val_acc={hist['acc'][-1]:.2f}%")
+
+    # 2) Accuracy vs K
+    print("\nAccuracy vs K (Fast, alpha=0.5, N=20, LR=0.01, 2 epochs):")
+    for K in [2, 4, 8]:
+        set_seed(42)
+        model = SimpleCNN(in_channels=in_channels)
+        betas, coeffs = fit_fast_to_honest(alpha=0.5, history_size=20, K=K, max_lag=100)
+        opt = FastFractionalMomentum(
+            model.parameters(), lr=0.01, betas=betas, coeffs=coeffs
+        )
+        hist, _, _ = train_and_evaluate(
+            "Fast", opt, model, trainset, valset, seed=42, epochs=2
+        )
+        print(f"  K={K}: val_acc={hist['acc'][-1]:.2f}%")
+
+    # 3) Time (step only) and memory vs N
+    print("\nTime(step) and memory vs N (Honest, alpha=0.5, LR=0.01, 1 epoch):")
+    for N in [10, 20, 50]:
+        set_seed(42)
+        model = SimpleCNN(in_channels=in_channels)
+        opt = HonestFractionalMomentum(
+            model.parameters(), lr=0.01, alpha=0.5, history_size=N
+        )
+        _, mem, step_time = train_and_evaluate(
+            "Honest", opt, model, trainset, valset, seed=42, epochs=1
+        )
+        print(f"  N={N}: step_time={step_time:.3f}s, optimizer_memory={mem:.3f}MB")
+
+
+def phase3_final_test(trainset, testset, in_channels, best_lrs, epochs_final=3):
+    print("\n=== PHASE 3: FINAL EVALUATION ON TEST SET (3 SEEDS) ===")
+
+    seeds = [42, 43, 44]
+    detailed_rows = []
+    summary = {m: {"acc": [], "mem": [], "step_time": []} for m in ["SGD", "Honest", "Fast"]}
+
+    # Precompute fast kernel coefficients once (deterministic)
+    betas_fast, coeffs_fast = fit_fast_to_honest(
+        alpha=0.5, history_size=20, K=4, max_lag=100
+    )
+
+    for run_idx, current_seed in enumerate(seeds, start=1):
+        print(f"\n--- Run {run_idx}/3 (seed={current_seed}) ---")
         set_seed(current_seed)
-        
-        # ВАЖНО: deepcopy делается ПОСЛЕ set_seed, чтобы веса были одинаковыми
-        model_sgd = copy.deepcopy(base_model)
-        opt_sgd = optim.SGD(model_sgd.parameters(), lr=best_lrs["SGD"], momentum=0.9)
-        hist_sgd, mem_sgd = train_and_evaluate("SGD", opt_sgd, model_sgd, trainset, testset, seed=current_seed, epochs=EPOCHS_FINAL)
-        results["SGD"]["acc"].append(hist_sgd['acc'][-1])
-        results["SGD"]["mem"].append(mem_sgd)
-        
-        model_honest = copy.deepcopy(base_model)
-        opt_honest = HonestFractionalMomentum(model_honest.parameters(), lr=best_lrs["Honnête"], alpha=ALPHA, history_size=N)
-        hist_honest, mem_honest = train_and_evaluate("Honnête", opt_honest, model_honest, trainset, testset, seed=current_seed, epochs=EPOCHS_FINAL)
-        results["Honnête"]["acc"].append(hist_honest['acc'][-1])
-        results["Honnête"]["mem"].append(mem_honest)
-        
-        model_fast = copy.deepcopy(base_model)
-        opt_fast = FastFractionalMomentum(model_fast.parameters(), lr=best_lrs["Rapide"], betas=betas, coeffs=coeffs)
-        hist_fast, mem_fast = train_and_evaluate("Rapide", opt_fast, model_fast, trainset, testset, seed=current_seed, epochs=EPOCHS_FINAL)
-        results["Rapide"]["acc"].append(hist_fast['acc'][-1])
-        results["Rapide"]["mem"].append(mem_fast)
+        base_model = SimpleCNN(in_channels=in_channels)
 
-    # --- ВЫВОД РЕЗУЛЬТАТОВ ---
-    print("\n" + "="*65)
-    print(" ФИНАЛЬНЫЕ РЕЗУЛЬТАТЫ (Среднее ± Разброс)")
-    print("="*65)
-    print(f"{'Метод':<15} | {'Best LR':<8} | {'Accuracy (%)':<20} | {'Память (MB)'}")
-    print("-" * 65)
-    for name, data in results.items():
-        acc_mean = np.mean(data['acc'])
-        acc_std = np.std(data['acc'])
-        mem_mean = np.mean(data['mem'])
-        print(f"{name:<15} | {best_lrs[name]:<8} | {acc_mean:.2f} ± {acc_std:.2f}       | {mem_mean:.2f} MB")
-    print("="*65)
-    
-    # Построение графика ядер
-    print("\nСохранение графика ядер...")
-    plot_kernels(ALPHA, N, K, save_path='results/kernels.png')
-    print("График сохранен в results/kernels.png")
+        for method in ["SGD", "Honest", "Fast"]:
+            model = copy.deepcopy(base_model)
+
+            if method == "SGD":
+                opt = optim.SGD(model.parameters(), lr=best_lrs["SGD"], momentum=0.9)
+            elif method == "Honest":
+                opt = HonestFractionalMomentum(
+                    model.parameters(),
+                    lr=best_lrs["Honest"],
+                    alpha=0.5,
+                    history_size=20,
+                )
+            else:
+                opt = FastFractionalMomentum(
+                    model.parameters(),
+                    lr=best_lrs["Fast"],
+                    betas=betas_fast,
+                    coeffs=coeffs_fast,
+                )
+
+            hist, mem, step_time = train_and_evaluate(
+                method,
+                opt,
+                model,
+                trainset,
+                testset,
+                seed=current_seed,
+                epochs=epochs_final,
+            )
+            acc = float(hist["acc"][-1])
+
+            summary[method]["acc"].append(acc)
+            summary[method]["mem"].append(mem)
+            summary[method]["step_time"].append(step_time)
+
+            detailed_rows.append(
+                {
+                    "run": run_idx,
+                    "method": method,
+                    "seed": current_seed,
+                    "lr": best_lrs[method],
+                    "acc": acc,
+                    "mem": mem,
+                    "step_time": step_time,
+                }
+            )
+
+    print("\n=== DETAILED TABLE PER RUN ===")
+    print(
+        f"{'Run':<4} | {'Method':<8} | {'Seed':<5} | {'LR':<8} | "
+        f"{'Acc (%)':<8} | {'Mem (MB)':<9} | {'StepTime (s)':<12}"
+    )
+    print("-" * 75)
+    for r in detailed_rows:
+        print(
+            f"{r['run']:<4} | {r['method']:<8} | {r['seed']:<5} | {r['lr']:<8} | "
+            f"{r['acc']:<8.2f} | {r['mem']:<9.3f} | {r['step_time']:<12.3f}"
+        )
+
+    print("\n=== SUMMARY (mean ± std over 3 seeds, TEST SET) ===")
+    print(
+        f"{'Method':<8} | {'Best LR':<8} | {'Accuracy (%)':<16} | "
+        f"{'Memory (MB)':<12} | {'StepTime (s)':<12}"
+    )
+    print("-" * 75)
+    for method, data in summary.items():
+        acc_mean = np.mean(data["acc"])
+        acc_std = np.std(data["acc"])
+        mem_mean = np.mean(data["mem"])
+        st_mean = np.mean(data["step_time"])
+        print(
+            f"{method:<8} | {best_lrs[method]:<8} | "
+            f"{acc_mean:.2f} ± {acc_std:.2f}     | "
+            f"{mem_mean:<12.3f} | {st_mean:<12.3f}"
+        )
+
+    # Save comparison plot (mean accuracy per method across 3 runs)
+    plt.figure(figsize=(7, 4))
+    methods = list(summary.keys())
+    mean_accs = [np.mean(summary[m]["acc"]) for m in methods]
+    std_accs = [np.std(summary[m]["acc"]) for m in methods]
+
+    plt.bar(methods, mean_accs, yerr=std_accs, capsize=5)
+    plt.title("Test accuracy per method (3 seeds, mean ± std)")
+    plt.ylabel("Accuracy (%)")
+    plt.grid(axis="y")
+    os.makedirs("results", exist_ok=True)
+    plt.savefig("results/comparison.png")
+    plt.close()
+    print("\nSaved comparison plot to: results/comparison.png")
+
+    return detailed_rows, summary
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Fractional Momentum experiments (MNIST / CIFAR-10)"
+    )
+    parser.add_argument(
+        "--dataset",
+        type=str,
+        default="MNIST",
+        choices=["MNIST", "CIFAR10"],
+        help="Dataset to use: MNIST or CIFAR10",
+    )
+    parser.add_argument(
+        "--epochs",
+        type=int,
+        default=3,
+        help="Number of epochs for the final test runs",
+    )
+    args = parser.parse_args()
+
+    os.makedirs("results", exist_ok=True)
+
+    # Shape check first (teacher's requirement)
+    check_model_shapes()
+
+    # Kernel tail analysis & plot (teacher's requirement)
+    analyze_and_plot_kernels(
+        alpha=0.5,
+        N=20,
+        K=4,
+        max_lag_fit=100,
+        max_lag_plot=200,
+        save_path="results/kernels_tail.png",
+    )
+
+    print(f"Loading dataset: {args.dataset}")
+    trainset, valset, testset = get_data_loaders(args.dataset)
+    in_channels = get_in_channels(args.dataset)
+    print(f"Using in_channels = {in_channels}")
+
+    # Phase 1: LR search
+    best_lrs, _ = phase1_lr_search(
+        trainset, valset, in_channels, epochs_search=2
+    )
+
+    # Phase 2: Sensitivity analysis
+    phase2_sensitivity(trainset, valset, in_channels)
+
+    # Phase 3: Final test evaluation with 3 seeds
+    phase3_final_test(
+        trainset, testset, in_channels, best_lrs, epochs_final=args.epochs
+    )
+
+    print("\nAll experiments finished.")
+
+
+if __name__ == "__main__":
+    main()
